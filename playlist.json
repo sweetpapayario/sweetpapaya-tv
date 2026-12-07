@@ -1,0 +1,30 @@
+{
+  "actualizado": "2026-12-07 v1",
+  "config": {
+    "pantalla_vertical": true,
+    "segundos_por_defecto": 8,
+    "revisar_cada_minutos": 5
+  },
+  "promos": [
+    {
+      "nombre": "2x1 Café Navidad",
+      "archivo": "promos/SP_2x1cafe_navidad_TV_USB_girado_derecha_v10.jpg",
+      "orientacion": "girada",
+      "segundos": 10,
+      "desde": "2026-12-01",
+      "hasta": "2026-12-31"
+    },
+    {
+      "nombre": "Shot de Jengibre",
+      "archivo": "promos/SP_shotjengibre_TV_USB_girado_derecha_v2.jpg",
+      "orientacion": "girada",
+      "segundos": 8
+    },
+    {
+      "nombre": "Licuados de Proteína",
+      "archivo": "promos/SP_licuadoproteina_TV_USB_girado_derecha_v4.jpg",
+      "orientacion": "girada",
+      "segundos": 8
+    }
+  ]
+}

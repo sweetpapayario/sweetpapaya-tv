@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Sweet Papaya TV</title>
+<style>
+  /* Sweet Papaya TV player. Written for Chrome 83 on Android 7 (no inset, no flex gap, ES5 only). */
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #FFFFFF; overflow: hidden; cursor: none; }
+  body { font-family: "Montserrat", Arial, sans-serif; color: #1B1918; }
+
+  /* Two ways to place a layer on the panel:
+     .flat = fills the screen as the TV sees it (landscape 1920x1080). For files already rotated right.
+     .rot  = a portrait canvas turned 90° clockwise. For upright 1080x1920 designs on the vertical TV. */
+  .flat { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; }
+  .rot  { position: fixed; top: 50%; left: 50%; width: 100vh; height: 100vw;
+          -webkit-transform: translate(-50%, -50%) rotate(90deg); transform: translate(-50%, -50%) rotate(90deg); }
+
+  .slide { opacity: 0; -webkit-transition: opacity .8s ease; transition: opacity .8s ease; background: #FFFFFF; }
+  .slide.on { opacity: 1; }
+  .slide img { display: block; width: 100%; height: 100%; object-fit: contain; }
+
+  .screen { display: -webkit-box; display: -webkit-flex; display: flex; -webkit-flex-direction: column; flex-direction: column;
+            -webkit-align-items: center; align-items: center; -webkit-justify-content: center; justify-content: center;
+            background: #FFFFFF; text-align: center; }
+  .screen img.logo { width: 78%; max-width: 900px; height: auto; }
+  .hidden { display: none !important; }
+
+  #inicio p { margin: 4vh 0 0; font-size: 3.2vh; color: #52530C; }
+  #btn { margin-top: 3vh; font: 700 3.4vh "Montserrat", Arial, sans-serif; color: #FFFFFF; background: #B2500E;
+         border: 0; border-radius: 1.2vh; padding: 2vh 6vh; outline: none; }
+  #btn:focus { box-shadow: 0 0 0 .8vh #FCBA00; }
+  #cuenta { font-size: 2.4vh; color: #52530C; margin-top: 2vh; }
+
+  #info { position: fixed; z-index: 50; background: rgba(27,25,24,.88); color: #FFFFFF; font: 2.2vh/1.5 Arial, sans-serif;
+          padding: 2vh 2.5vh; border-radius: 1vh; text-align: left; white-space: pre-line; }
+  #info.flat, #info.rot { width: auto; height: auto; }
+  #info.flat { top: 2vh; left: 2vh; }
+  #info.rot { top: 50%; left: 50%; max-width: 90vh; }
+
+  #awake { position: fixed; bottom: 0; right: 0; width: 2px; height: 2px; opacity: .02; }
+</style>
+</head>
+<body>
+
+<div id="a" class="slide flat"><img alt=""></div>
+<div id="b" class="slide flat"><img alt=""></div>
+
+<div id="vacio" class="screen rot hidden">
+  <img class="logo" src="assets/logo.jpg" alt="Sweet Papaya">
+</div>
+
+<div id="inicio" class="screen rot">
+  <img class="logo" src="assets/logo.jpg" alt="Sweet Papaya">
+  <p>Pantalla de promociones</p>
+  <button id="btn" type="button" autofocus>Presiona OK para iniciar</button>
+  <div id="cuenta"></div>
+</div>
+
+<div id="info" class="rot hidden"></div>
+
+<video id="awake" src="assets/keepawake.mp4" muted loop playsinline autoplay></video>
+
+<script>
+(function () {
+  'use strict';
+
+  // ---------- state ----------
+  var cfg = { pantalla_vertical: true, segundos_por_defecto: 8, revisar_cada_minutos: 5 };
+  var promos = [];          // from playlist.json
+  var cache = {};           // src -> {img, ok, fail}
+  var layers = [document.getElementById('a'), document.getElementById('b')];
+  var front = 0;            // which layer is showing
+  var idx = -1;             // position in active list
+  var timer = null;
+  var started = false;
+  var loadedAt = null, lastError = '', playlistVersion = '';
+  var DEBUG = /[?&]debug=1/.test(location.search);
+
+  var $ = function (id) { return document.getElementById(id); };
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function today() { var d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function nowHM() { var d = new Date(); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+  var DIAS = ['dom', 'lun', 'mar', 'mie', 'jue', 'vie', 'sab'];
+
+  // ---------- which promos are live right now ----------
+  function isActive(p) {
+    if (!p || !p.archivo || p.activo === false) return false;
+    var t = today();
+    if (p.desde && t < p.desde) return false;
+    if (p.hasta && t > p.hasta) return false;
+    if (p.dias && p.dias.length) {
+      var d = DIAS[new Date().getDay()], hit = false;
+      for (var i = 0; i < p.dias.length; i++) {
+        if (String(p.dias[i]).toLowerCase().replace('é', 'e').slice(0, 3) === d) hit = true;
+      }
+      if (!hit) return false;
+    }
+    if (p.horas && /^\d\d:\d\d-\d\d:\d\d$/.test(p.horas)) {
+      var hm = nowHM(), from = p.horas.slice(0, 5), to = p.horas.slice(6, 11);
+      if (hm < from || hm >= to) return false;
+    }
+    return true;
+  }
+  function activeList() {
+    var out = [];
+    for (var i = 0; i < promos.length; i++) if (isActive(promos[i])) out.push(promos[i]);
+    return out;
+  }
+
+  // ---------- image preloading ----------
+  function preload(src) {
+    if (cache[src]) return cache[src];
+    var c = { img: new Image(), ok: false, fail: false };
+    c.img.onload = function () { c.ok = c.img.naturalWidth > 0; };
+    c.img.onerror = function () { c.fail = true; };
+    c.img.src = src;
+    cache[src] = c;
+    return c;
+  }
+  function syncCache() {
+    var keep = {};
+    for (var i = 0; i < promos.length; i++) if (promos[i].archivo) keep[promos[i].archivo] = true;
+    for (var k in cache) if (cache.hasOwnProperty(k) && !keep[k]) delete cache[k];
+    for (var j = 0; j < promos.length; j++) if (promos[j].archivo) preload(promos[j].archivo);
+    // drop retired promos from the offline copy so the TV's storage doesn't fill up
+    try {
+      if (window.caches) caches.open('sp-tv-v1').then(function (c) {
+        c.keys().then(function (reqs) {
+          for (var r = 0; r < reqs.length; r++) {
+            var u = reqs[r].url, m = u.indexOf('/promos/');
+            if (m > -1 && !keep[decodeURIComponent(u.slice(u.lastIndexOf('promos/')))]) c['delete'](reqs[r]);
+          }
+        });
+      })['catch'](function () {});
+    } catch (e) {}
+  }
+
+  // ---------- show ----------
+  function setOrientation(el, vertical) { el.className = el.className.replace(/\b(flat|rot)\b/g, '').replace(/\s+/g, ' ') + (vertical ? ' rot' : ' flat'); }
+
+  function showEmpty(on) {
+    var v = $('vacio');
+    setOrientation(v, cfg.pantalla_vertical !== false);
+    if (on) { v.className = v.className.replace(/\bhidden\b/g, ''); layers[0].className = layers[0].className.replace(/\bon\b/g, ''); layers[1].className = layers[1].className.replace(/\bon\b/g, ''); }
+    else if (!/\bhidden\b/.test(v.className)) v.className += ' hidden';
+  }
+
+  function next() {
+    clearTimeout(timer);
+    var list = activeList();
+    var ready = [];
+    for (var i = 0; i < list.length; i++) { var c = preload(list[i].archivo); if (c.ok) ready.push(list[i]); }
+
+    if (!ready.length) {
+      showEmpty(true);
+      timer = setTimeout(next, 5000); // check again soon (images may still be downloading)
+      return;
+    }
+    showEmpty(false);
+
+    idx = (idx + 1) % ready.length;
+    var p = ready[idx];
+    var back = layers[1 - front];
+    // upright design on a vertical TV gets rotated; files already rotated are shown as-is
+    var rotate = (cfg.pantalla_vertical !== false) && p.orientacion === 'vertical';
+    setOrientation(back, rotate);
+    back.getElementsByTagName('img')[0].src = p.archivo;
+    back.className = back.className.replace(/\bon\b/g, '') + ' on';
+    layers[front].className = layers[front].className.replace(/\bon\b/g, '');
+    front = 1 - front;
+
+    var secs = Number(p.segundos) > 0 ? Number(p.segundos) : (Number(cfg.segundos_por_defecto) || 8);
+    timer = setTimeout(next, secs * 1000);
+  }
+
+  // ---------- playlist ----------
+  function loadPlaylist() {
+    var x = new XMLHttpRequest();
+    x.open('GET', 'playlist.json?t=' + Date.now(), true);
+    x.timeout = 20000;
+    x.onload = function () {
+      if (x.status !== 200) { lastError = 'playlist HTTP ' + x.status; return; }
+      try {
+        var data = JSON.parse(x.responseText);
+        if (data.config) for (var k in data.config) if (data.config.hasOwnProperty(k)) cfg[k] = data.config[k];
+        promos = data.promos || [];
+        playlistVersion = data.actualizado || '';
+        loadedAt = new Date();
+        lastError = '';
+        syncCache();
+        setOrientation($('inicio'), cfg.pantalla_vertical !== false);
+        setOrientation($('info'), cfg.pantalla_vertical !== false);
+      } catch (e) { lastError = 'playlist JSON: ' + e.message; }
+    };
+    x.onerror = function () { lastError = 'sin conexión (' + nowHM() + ')'; };
+    x.ontimeout = x.onerror;
+    x.send();
+  }
+  function schedulePlaylist() {
+    var mins = Number(cfg.revisar_cada_minutos) || 5;
+    setTimeout(function () { loadPlaylist(); schedulePlaylist(); }, mins * 60000);
+  }
+
+  // ---------- start, full screen, keep awake ----------
+  function isFull() { return !!(document.fullscreenElement || document.webkitFullscreenElement); }
+  function goFull() {
+    if (isFull()) return;
+    var el = document.documentElement;
+    try {
+      var r = el.requestFullscreen ? el.requestFullscreen() : (el.webkitRequestFullscreen ? el.webkitRequestFullscreen() : null);
+      if (r && r['catch']) r['catch'](function () {});
+    } catch (e) {}
+  }
+  function keepAwake() { var v = $('awake'); try { var r = v.play(); if (r && r['catch']) r['catch'](function () {}); } catch (e) {} }
+
+  function start(withFull) {
+    if (withFull) goFull();
+    keepAwake();
+    if (started) return;
+    started = true;
+    var s = $('inicio'); s.className += ' hidden';
+    next();
+  }
+
+  // ---------- info overlay (press Arriba/Abajo or Info on the remote) ----------
+  var infoTimer = null;
+  function info(show) {
+    var el = $('info');
+    if (!show) { if (!/\bhidden\b/.test(el.className)) el.className += ' hidden'; return; }
+    var list = activeList(), names = [];
+    for (var i = 0; i < list.length; i++) {
+      var c = cache[list[i].archivo];
+      names.push('• ' + (list[i].nombre || list[i].archivo) + (c && c.fail ? '  ⚠ no carga' : (c && !c.ok ? '  (descargando)' : '')));
+    }
+    el.textContent = 'Sweet Papaya TV\n' +
+      'Hora de la TV: ' + today() + ' ' + nowHM() + '\n' +
+      'Playlist: ' + (playlistVersion || '—') + (loadedAt ? '  (revisada ' + pad(loadedAt.getHours()) + ':' + pad(loadedAt.getMinutes()) + ')' : '') + '\n' +
+      'Promos activas: ' + list.length + ' de ' + promos.length + '\n' + names.join('\n') +
+      (lastError ? '\n⚠ ' + lastError : '') + '\nPantalla completa: ' + (isFull() ? 'sí' : 'no');
+    el.className = el.className.replace(/\bhidden\b/g, '');
+    clearTimeout(infoTimer);
+    if (!DEBUG) infoTimer = setTimeout(function () { info(false); }, 15000);
+  }
+
+  document.addEventListener('keydown', function (e) {
+    var k = e.key || '', code = e.keyCode;
+    if (k === 'ArrowUp' || k === 'ArrowDown' || code === 38 || code === 40 || code === 165 || k === 'Info') { info(true); e.preventDefault(); return; }
+    // OK / Enter / any other key: start and go full screen
+    start(true);
+  });
+  document.addEventListener('click', function () { start(true); });
+  $('btn').addEventListener('click', function (e) { e.stopPropagation(); start(true); });
+
+  // Auto-start after 15 s even if nobody presses OK (address bar may stay visible until someone does)
+  var left = 15;
+  var cd = setInterval(function () {
+    if (started) { clearInterval(cd); return; }
+    left--; $('cuenta').textContent = 'Inicia solo en ' + left + ' s';
+    if (left <= 0) { clearInterval(cd); start(false); }
+  }, 1000);
+  try { $('btn').focus(); } catch (e) {}
+
+  // Offline support: keeps the last good copy of the page and promos for when the Wi-Fi drops at boot
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    try { navigator.serviceWorker.register('sw.js'); } catch (e) {}
+  }
+
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) keepAwake(); });
+
+  loadPlaylist();
+  schedulePlaylist();
+  if (DEBUG) setInterval(function () { info(true); }, 5000);
+})();
+</script>
+</body>
+</html>

@@ -5,7 +5,7 @@ Promo loop for the in-store TV (Plaza Río). The TV opens this page in Chrome an
 - Data: Firestore `tv_pub/estado` + `tv_pub/img_<id>` (test data: `t_tv_pub`, open this page with `?pruebas`). The page checks every 20 s.
 - Fallback: while the POS has no TV data yet (or can't be read), it plays `playlist.json` below.
 
-- **TV address:** https://sweetpapayario.github.io/sweetpapaya-tv/
+- **TV address:** https://sweetpapayario.github.io/sweetpapaya-tv/ · short: **is.gd/sptv14** (test data: is.gd/sptv14p)
 - **Check status on the TV:** press Up or Down on the remote. Or open `?debug=1` on any device.
 
 ## Files

@@ -8,27 +8,29 @@
 <meta name="color-scheme" content="only light">
 <title>Sweet Papaya TV</title>
 <style>
-  /* Sweet Papaya TV player. Written for Chrome 83 on Android 7 (no inset, no flex gap, ES5 only). */
+  /* Sweet Papaya TV player v2. Written for Chrome 83 on Android 7 (no inset, no flex gap, ES5 only).
+     Content comes from the POS (Dirección → TV) through Firestore; playlist.json is the fallback. */
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #FFFFFF; overflow: hidden; cursor: none; }
   body { font-family: "Montserrat", Arial, sans-serif; color: #1B1918; }
 
-  /* Two ways to place a layer on the panel:
-     .flat = fills the screen as the TV sees it (landscape 1920x1080). For files already rotated right.
-     .rot  = a portrait canvas turned 90° clockwise. For upright 1080x1920 designs on the vertical TV. */
+  /* .flat = landscape panel as the TV sees it · .rot = portrait canvas turned 90° clockwise (vertical TV) */
   .flat { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; }
   .rot  { position: fixed; top: 50%; left: 50%; width: 100vh; height: 100vw;
           -webkit-transform: translate(-50%, -50%) rotate(90deg); transform: translate(-50%, -50%) rotate(90deg); }
 
-  .slide { opacity: 0; -webkit-transition: opacity .8s ease; transition: opacity .8s ease; background: #FFFFFF; }
-  .slide.on { opacity: 1; }
+  .slide { visibility: hidden; overflow: hidden; background: #FFFFFF; -webkit-perspective: 1400px; perspective: 1400px; }
+  .slide.on { visibility: visible; }
+  .slide .fx { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: #FFFFFF;
+               -webkit-backface-visibility: hidden; backface-visibility: hidden; will-change: transform, opacity; }
   .slide img { display: block; width: 100%; height: 100%; object-fit: contain; }
 
   .screen { display: -webkit-box; display: -webkit-flex; display: flex; -webkit-flex-direction: column; flex-direction: column;
             -webkit-align-items: center; align-items: center; -webkit-justify-content: center; justify-content: center;
-            background: #FFFFFF; text-align: center; }
+            background: #FFFFFF; text-align: center; z-index: 5; }
   .screen img.logo { width: 78%; max-width: 900px; height: auto; }
   .hidden { display: none !important; }
 
+  #inicio { z-index: 10; }
   #inicio p { margin: 4vh 0 0; font-size: 3.2vh; color: #52530C; }
   #btn { margin-top: 3vh; font: 700 3.4vh "Montserrat", Arial, sans-serif; color: #FFFFFF; background: #B2500E;
          border: 0; border-radius: 1.2vh; padding: 2vh 6vh; outline: none; }
@@ -46,8 +48,8 @@
 </head>
 <body>
 
-<div id="a" class="slide flat"><img alt=""></div>
-<div id="b" class="slide flat"><img alt=""></div>
+<div id="a" class="slide rot"><div class="fx"><img alt=""></div></div>
+<div id="b" class="slide rot"><div class="fx"><img alt=""></div></div>
 
 <div id="vacio" class="screen rot hidden">
   <img class="logo" src="assets/logo.jpg" alt="Sweet Papaya">
@@ -68,141 +70,238 @@
 (function () {
   'use strict';
 
-  // ---------- state ----------
-  var cfg = { pantalla_vertical: true, segundos_por_defecto: 8, revisar_cada_minutos: 5 };
-  var promos = [];          // from playlist.json
-  var cache = {};           // src -> {img, ok, fail}
-  var layers = [document.getElementById('a'), document.getElementById('b')];
-  var front = 0;            // which layer is showing
-  var idx = -1;             // position in active list
-  var timer = null;
-  var started = false;
-  var loadedAt = null, lastError = '', playlistVersion = '';
+  // ---------- settings ----------
+  var TEST = /[?&]pruebas(=|&|$)/.test(location.search);
   var DEBUG = /[?&]debug=1/.test(location.search);
+  var FS = 'https://firestore.googleapis.com/v1/projects/sweetpapaya-pos/databases/(default)/documents/' + (TEST ? 't_tv_pub/' : 'tv_pub/');
+  var KEY = 'AIzaSyAWCNsPotRoh2t3snpplSPT0slvAOlJm48';   // public web key of the POS project (read-only access is set in the database rules)
+  var POLL_MS = 20000, FX_MS = 1100;
+
+  // ---------- state ----------
+  var cfg = { pantalla_vertical: true, segundos_por_defecto: 8, on: true, anim: true };
+  var promos = [];          // [{key, nombre, src, orientacion, segundos, desde, hasta, dias, horas, activo}]
+  var cache = {};           // key -> {img, ok, fail}
+  var imgData = {};         // Firestore ad id -> data URL
+  var source = '', ver = null, loadedAt = null, lastError = '', legacyLoaded = false;
+  var layers = [document.getElementById('a'), document.getElementById('b')];
+  var front = 0, idx = -1, timer = null, started = false, lastFx = '', shownKey = '';
 
   var $ = function (id) { return document.getElementById(id); };
   function pad(n) { return (n < 10 ? '0' : '') + n; }
   function today() { var d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
   function nowHM() { var d = new Date(); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
   var DIAS = ['dom', 'lun', 'mar', 'mie', 'jue', 'vie', 'sab'];
+  function hasClass(el, c) { return (' ' + el.className + ' ').indexOf(' ' + c + ' ') > -1; }
+  function addClass(el, c) { if (!hasClass(el, c)) el.className = (el.className + ' ' + c).replace(/^\s+/, ''); }
+  function delClass(el, c) { el.className = (' ' + el.className + ' ').replace(' ' + c + ' ', ' ').replace(/^\s+|\s+$/g, ''); }
+
+  // ---------- small HTTP + Firestore helpers ----------
+  function get(url, ok, fail) {
+    var x = new XMLHttpRequest();
+    x.open('GET', url, true); x.timeout = 25000;
+    x.onload = function () { if (x.status === 200) { try { ok(JSON.parse(x.responseText)); } catch (e) { fail('datos dañados'); } } else fail(x.status); };
+    x.onerror = function () { fail('sin conexión'); }; x.ontimeout = x.onerror;
+    x.send();
+  }
+  function dec(v) {   // Firestore REST value -> plain JS
+    if (!v) return null;
+    if ('stringValue' in v) return v.stringValue;
+    if ('integerValue' in v) return Number(v.integerValue);
+    if ('doubleValue' in v) return Number(v.doubleValue);
+    if ('booleanValue' in v) return v.booleanValue;
+    if ('nullValue' in v) return null;
+    if ('timestampValue' in v) return v.timestampValue;
+    if ('arrayValue' in v) { var a = (v.arrayValue.values || []), out = []; for (var i = 0; i < a.length; i++) out.push(dec(a[i])); return out; }
+    if ('mapValue' in v) return decFields(v.mapValue.fields || {});
+    return null;
+  }
+  function decFields(f) { var o = {}; for (var k in f) if (f.hasOwnProperty(k)) o[k] = dec(f[k]); return o; }
+
+  // ---------- offline copy (survives a power cut with no Wi-Fi) ----------
+  var CN = 'sp-tv-data' + (TEST ? '-t' : '');
+  function keep(name, text) { try { if (window.caches) caches.open(CN).then(function (c) { c.put('/__tv/' + name, new Response(text)); })['catch'](function () {}); } catch (e) {} }
+  function recall(name, cb) {
+    try {
+      if (!window.caches) return cb(null);
+      caches.open(CN).then(function (c) { return c.match('/__tv/' + name); }).then(function (r) { return r ? r.text() : null; }).then(cb, function () { cb(null); });
+    } catch (e) { cb(null); }
+  }
+  function forget(names) {
+    try { if (window.caches) caches.open(CN).then(function (c) { for (var i = 0; i < names.length; i++) c['delete']('/__tv/' + names[i]); })['catch'](function () {}); } catch (e) {}
+  }
+
+  // ---------- source 1: POS (Dirección → TV) ----------
+  function poll() {
+    get(FS + 'estado?key=' + KEY, function (doc) {
+      lastError = ''; loadedAt = new Date();
+      applyPos(decFields(doc.fields || {}), true);
+    }, function (err) {
+      if (err === 404 || err === 403) {           // nothing in the POS yet (or access not open yet): use playlist.json
+        lastError = err === 403 ? 'el POS aún no da acceso a la TV' : '';
+        if (source !== 'pos') loadLegacy();
+        return;
+      }
+      lastError = 'sin conexión (' + nowHM() + ')';
+      if (!source) recall('estado', function (t) { if (t && !source) { try { applyPos(JSON.parse(t), false); } catch (e) {} } else if (!source) loadLegacy(); });
+    });
+  }
+  function applyPos(st, fresh) {
+    source = 'pos';
+    cfg.on = st.on !== false;
+    cfg.anim = st.anim !== false;
+    cfg.segundos_por_defecto = Number(st.dur) >= 3 ? Number(st.dur) : 8;
+    var ads = st.ads || [];
+    if (fresh) keep('estado', JSON.stringify(st));
+    if (st.ver === ver && promos.length === ads.length) return;
+    ver = st.ver;
+    var list = [], ids = {};
+    for (var i = 0; i < ads.length; i++) {
+      var a = ads[i]; if (!a || !a.id) continue; ids[a.id] = 1;
+      list.push({ key: 'pos:' + a.id, id: a.id, nombre: a.name || '', orientacion: 'vertical', desde: a.from || '', hasta: a.to || '', activo: a.on !== false, src: imgData[a.id] || '' });
+      if (!imgData[a.id]) fetchImg(a.id);
+    }
+    var gone = [];
+    for (var k in imgData) if (imgData.hasOwnProperty(k) && !ids[k]) { delete imgData[k]; gone.push('img/' + k); }
+    if (gone.length) forget(gone);
+    promos = list; syncCache();
+  }
+  function fetchImg(id) {
+    if (fetchImg[id]) return; fetchImg[id] = 1;
+    var done = function (data) {
+      delete fetchImg[id]; if (!data) return;
+      imgData[id] = data;
+      for (var i = 0; i < promos.length; i++) if (promos[i].id === id) promos[i].src = data;
+      preload(findById(id));
+    };
+    get(FS + 'img_' + id + '?key=' + KEY, function (doc) {
+      var d = decFields(doc.fields || {}).data;
+      if (d && /^data:image\//.test(d)) { keep('img/' + id, d); done(d); } else done(null);
+    }, function () { recall('img/' + id, function (t) { done(t && /^data:image\//.test(t) ? t : null); }); });
+  }
+  function findById(id) { for (var i = 0; i < promos.length; i++) if (promos[i].id === id) return promos[i]; return null; }
+
+  // ---------- source 2 (fallback): playlist.json in this repo ----------
+  function loadLegacy() {
+    var x = new XMLHttpRequest();
+    x.open('GET', 'playlist.json?t=' + Date.now(), true); x.timeout = 20000;
+    x.onload = function () {
+      if (x.status !== 200 || source === 'pos') return;
+      try {
+        var data = JSON.parse(x.responseText), c = data.config || {}, list = data.promos || [];
+        cfg.pantalla_vertical = c.pantalla_vertical !== false; cfg.segundos_por_defecto = Number(c.segundos_por_defecto) || 8; cfg.on = true; cfg.anim = true;
+        promos = [];
+        for (var i = 0; i < list.length; i++) {
+          var p = list[i]; if (!p || !p.archivo) continue;
+          promos.push({ key: 'json:' + p.archivo, nombre: p.nombre || p.archivo, src: p.archivo, orientacion: p.orientacion || 'girada', segundos: p.segundos,
+                        desde: p.desde || '', hasta: p.hasta || '', dias: p.dias, horas: p.horas, activo: p.activo !== false });
+        }
+        source = 'playlist'; ver = data.actualizado || ''; legacyLoaded = true; loadedAt = new Date();
+        syncCache();
+      } catch (e) { lastError = 'playlist: ' + e.message; }
+    };
+    x.send();
+  }
 
   // ---------- which promos are live right now ----------
   function isActive(p) {
-    if (!p || !p.archivo || p.activo === false) return false;
+    if (!p || !p.activo) return false;
     var t = today();
     if (p.desde && t < p.desde) return false;
     if (p.hasta && t > p.hasta) return false;
     if (p.dias && p.dias.length) {
       var d = DIAS[new Date().getDay()], hit = false;
-      for (var i = 0; i < p.dias.length; i++) {
-        if (String(p.dias[i]).toLowerCase().replace('é', 'e').slice(0, 3) === d) hit = true;
-      }
+      for (var i = 0; i < p.dias.length; i++) if (String(p.dias[i]).toLowerCase().replace('é', 'e').slice(0, 3) === d) hit = true;
       if (!hit) return false;
     }
-    if (p.horas && /^\d\d:\d\d-\d\d:\d\d$/.test(p.horas)) {
-      var hm = nowHM(), from = p.horas.slice(0, 5), to = p.horas.slice(6, 11);
-      if (hm < from || hm >= to) return false;
-    }
+    if (p.horas && /^\d\d:\d\d-\d\d:\d\d$/.test(p.horas)) { var hm = nowHM(); if (hm < p.horas.slice(0, 5) || hm >= p.horas.slice(6, 11)) return false; }
     return true;
   }
-  function activeList() {
-    var out = [];
-    for (var i = 0; i < promos.length; i++) if (isActive(promos[i])) out.push(promos[i]);
-    return out;
-  }
+  function activeList() { var out = []; for (var i = 0; i < promos.length; i++) if (isActive(promos[i])) out.push(promos[i]); return out; }
 
   // ---------- image preloading ----------
-  function preload(src) {
-    if (cache[src]) return cache[src];
-    var c = { img: new Image(), ok: false, fail: false };
+  function preload(p) {
+    if (!p || !p.src) return null;
+    var c = cache[p.key];
+    if (c && c.src === p.src) return c;
+    c = { img: new Image(), ok: false, fail: false, src: p.src };
     c.img.onload = function () { c.ok = c.img.naturalWidth > 0; };
     c.img.onerror = function () { c.fail = true; };
-    c.img.src = src;
-    cache[src] = c;
+    c.img.src = p.src;
+    cache[p.key] = c;
     return c;
   }
   function syncCache() {
-    var keep = {};
-    for (var i = 0; i < promos.length; i++) if (promos[i].archivo) keep[promos[i].archivo] = true;
-    for (var k in cache) if (cache.hasOwnProperty(k) && !keep[k]) delete cache[k];
-    for (var j = 0; j < promos.length; j++) if (promos[j].archivo) preload(promos[j].archivo);
-    // drop retired promos from the offline copy so the TV's storage doesn't fill up
-    try {
-      if (window.caches) caches.open('sp-tv-v1').then(function (c) {
-        c.keys().then(function (reqs) {
-          for (var r = 0; r < reqs.length; r++) {
-            var u = reqs[r].url, m = u.indexOf('/promos/');
-            if (m > -1 && !keep[decodeURIComponent(u.slice(u.lastIndexOf('promos/')))]) c['delete'](reqs[r]);
-          }
-        });
-      })['catch'](function () {});
-    } catch (e) {}
+    var keepK = {};
+    for (var i = 0; i < promos.length; i++) { keepK[promos[i].key] = 1; preload(promos[i]); }
+    for (var k in cache) if (cache.hasOwnProperty(k) && !keepK[k]) delete cache[k];
   }
 
-  // ---------- show ----------
-  function setOrientation(el, vertical) { el.className = el.className.replace(/\b(flat|rot)\b/g, '').replace(/\s+/g, ' ') + (vertical ? ' rot' : ' flat'); }
+  // ---------- transitions ----------
+  // from = state of the incoming slide before it animates in; out = where the leaving slide goes. Incoming always ends at rest.
+  var FX = {
+    fundido:    { from: { opacity: '0' }, out: { opacity: '0' } },
+    izquierda:  { from: { transform: 'translateX(100%)' }, out: { transform: 'translateX(-100%)' } },
+    derecha:    { from: { transform: 'translateX(-100%)' }, out: { transform: 'translateX(100%)' } },
+    arriba:     { from: { transform: 'translateY(100%)' }, out: { transform: 'translateY(-100%)' } },
+    abajo:      { from: { transform: 'translateY(-100%)' }, out: { transform: 'translateY(100%)' } },
+    acercar:    { from: { transform: 'scale(1.3)', opacity: '0' }, out: { opacity: '0' } },
+    alejar:     { from: { transform: 'scale(.6)', opacity: '0' }, out: { transform: 'scale(1.2)', opacity: '0' } },
+    girar:      { from: { transform: 'rotateY(90deg)' }, out: { transform: 'rotateY(-90deg)' }, half: true },
+    cortina:    { from: { clip: 'inset(0 0 100% 0)' }, to: { clip: 'inset(0 0 0 0)' }, out: {} },
+    circulo:    { from: { clip: 'circle(0% at 50% 50%)' }, to: { clip: 'circle(80% at 50% 50%)' }, out: {} },
+    diagonal:   { from: { transform: 'translate(60%, 60%) rotate(8deg)', opacity: '0' }, out: { transform: 'translate(-40%, -40%) rotate(-6deg)', opacity: '0' } }
+  };
+  var FX_NAMES = []; for (var fk in FX) if (FX.hasOwnProperty(fk)) FX_NAMES.push(fk);
+  function pickFx() {
+    if (!cfg.anim) return 'fundido';
+    var n; do { n = FX_NAMES[Math.floor(Math.random() * FX_NAMES.length)]; } while (n === lastFx && FX_NAMES.length > 1);
+    lastFx = n; return n;
+  }
+  function setStyle(fx, s, ms, delay) {
+    var tr = ms ? 'transform ' + ms + 'ms ease-in-out ' + (delay || 0) + 'ms, opacity ' + ms + 'ms ease-in-out ' + (delay || 0) + 'ms, clip-path ' + ms + 'ms ease-in-out ' + (delay || 0) + 'ms' : 'none';
+    fx.style.webkitTransition = tr.replace(/transform/g, '-webkit-transform'); fx.style.transition = tr;
+    var t = s.transform || 'none';
+    fx.style.webkitTransform = t; fx.style.transform = t;
+    fx.style.opacity = s.opacity == null ? '1' : s.opacity;
+    var c = s.clip || 'none'; fx.style.webkitClipPath = c; fx.style.clipPath = c;
+  }
+  function setOrientation(el, vertical) { delClass(el, 'flat'); delClass(el, 'rot'); addClass(el, vertical ? 'rot' : 'flat'); }
+
+  function showSlide(p, first) {
+    var inL = layers[1 - front], outL = layers[front], name = first ? 'fundido' : pickFx(), F = FX[name];
+    var inFx = inL.firstElementChild, outFx = outL.firstElementChild, ms = F.half ? Math.round(FX_MS / 2) : FX_MS;
+    setOrientation(inL, (cfg.pantalla_vertical !== false) && p.orientacion === 'vertical');
+    inFx.getElementsByTagName('img')[0].src = p.src;
+    inL.style.zIndex = '2'; outL.style.zIndex = '1';
+    setStyle(inFx, F.from, 0);
+    addClass(inL, 'on');
+    void inFx.offsetWidth;                                   // commit the start position before animating
+    setStyle(inFx, F.to || {}, ms, F.half ? ms : 0);
+    if (hasClass(outL, 'on')) setStyle(outFx, F.out, ms, 0);
+    var leaving = outL;
+    setTimeout(function () { if (leaving !== layers[front]) { delClass(leaving, 'on'); setStyle(leaving.firstElementChild, {}, 0); } }, (F.half ? ms * 2 : ms) + 80);
+    front = 1 - front; shownKey = p.key;
+  }
+  function hideSlides() { for (var i = 0; i < 2; i++) { delClass(layers[i], 'on'); setStyle(layers[i].firstElementChild, {}, 0); } shownKey = ''; }
 
   function showEmpty(on) {
     var v = $('vacio');
     setOrientation(v, cfg.pantalla_vertical !== false);
-    if (on) { v.className = v.className.replace(/\bhidden\b/g, ''); layers[0].className = layers[0].className.replace(/\bon\b/g, ''); layers[1].className = layers[1].className.replace(/\bon\b/g, ''); }
-    else if (!/\bhidden\b/.test(v.className)) v.className += ' hidden';
+    if (on) { delClass(v, 'hidden'); hideSlides(); } else addClass(v, 'hidden');
   }
 
   function next() {
     clearTimeout(timer);
-    var list = activeList();
     var ready = [];
-    for (var i = 0; i < list.length; i++) { var c = preload(list[i].archivo); if (c.ok) ready.push(list[i]); }
-
-    if (!ready.length) {
-      showEmpty(true);
-      timer = setTimeout(next, 5000); // check again soon (images may still be downloading)
-      return;
-    }
+    if (cfg.on) { var list = activeList(); for (var i = 0; i < list.length; i++) { var c = preload(list[i]); if (c && c.ok) ready.push(list[i]); } }
+    if (!ready.length) { showEmpty(true); timer = setTimeout(next, 3000); return; }
+    var wasEmpty = !hasClass($('vacio'), 'hidden') || !shownKey;
     showEmpty(false);
-
     idx = (idx + 1) % ready.length;
     var p = ready[idx];
-    var back = layers[1 - front];
-    // upright design on a vertical TV gets rotated; files already rotated are shown as-is
-    var rotate = (cfg.pantalla_vertical !== false) && p.orientacion === 'vertical';
-    setOrientation(back, rotate);
-    back.getElementsByTagName('img')[0].src = p.archivo;
-    back.className = back.className.replace(/\bon\b/g, '') + ' on';
-    layers[front].className = layers[front].className.replace(/\bon\b/g, '');
-    front = 1 - front;
-
+    if (ready.length > 1 || p.key !== shownKey) showSlide(p, wasEmpty);
     var secs = Number(p.segundos) > 0 ? Number(p.segundos) : (Number(cfg.segundos_por_defecto) || 8);
     timer = setTimeout(next, secs * 1000);
-  }
-
-  // ---------- playlist ----------
-  function loadPlaylist() {
-    var x = new XMLHttpRequest();
-    x.open('GET', 'playlist.json?t=' + Date.now(), true);
-    x.timeout = 20000;
-    x.onload = function () {
-      if (x.status !== 200) { lastError = 'playlist HTTP ' + x.status; return; }
-      try {
-        var data = JSON.parse(x.responseText);
-        if (data.config) for (var k in data.config) if (data.config.hasOwnProperty(k)) cfg[k] = data.config[k];
-        promos = data.promos || [];
-        playlistVersion = data.actualizado || '';
-        loadedAt = new Date();
-        lastError = '';
-        syncCache();
-        setOrientation($('inicio'), cfg.pantalla_vertical !== false);
-        setOrientation($('info'), cfg.pantalla_vertical !== false);
-      } catch (e) { lastError = 'playlist JSON: ' + e.message; }
-    };
-    x.onerror = function () { lastError = 'sin conexión (' + nowHM() + ')'; };
-    x.ontimeout = x.onerror;
-    x.send();
-  }
-  function schedulePlaylist() {
-    var mins = Number(cfg.revisar_cada_minutos) || 5;
-    setTimeout(function () { loadPlaylist(); schedulePlaylist(); }, mins * 60000);
   }
 
   // ---------- start, full screen, keep awake ----------
@@ -210,38 +309,32 @@
   function goFull() {
     if (isFull()) return;
     var el = document.documentElement;
-    try {
-      var r = el.requestFullscreen ? el.requestFullscreen() : (el.webkitRequestFullscreen ? el.webkitRequestFullscreen() : null);
-      if (r && r['catch']) r['catch'](function () {});
-    } catch (e) {}
+    try { var r = el.requestFullscreen ? el.requestFullscreen() : (el.webkitRequestFullscreen ? el.webkitRequestFullscreen() : null); if (r && r['catch']) r['catch'](function () {}); } catch (e) {}
   }
   function keepAwake() { var v = $('awake'); try { var r = v.play(); if (r && r['catch']) r['catch'](function () {}); } catch (e) {} }
-
   function start(withFull) {
     if (withFull) goFull();
     keepAwake();
     if (started) return;
-    started = true;
-    var s = $('inicio'); s.className += ' hidden';
+    started = true; addClass($('inicio'), 'hidden');
     next();
   }
 
-  // ---------- info overlay (press Arriba/Abajo or Info on the remote) ----------
+  // ---------- status overlay (Up/Down or Info on the remote) ----------
   var infoTimer = null;
   function info(show) {
     var el = $('info');
-    if (!show) { if (!/\bhidden\b/.test(el.className)) el.className += ' hidden'; return; }
+    if (!show) { addClass(el, 'hidden'); return; }
     var list = activeList(), names = [];
-    for (var i = 0; i < list.length; i++) {
-      var c = cache[list[i].archivo];
-      names.push('• ' + (list[i].nombre || list[i].archivo) + (c && c.fail ? '  ⚠ no carga' : (c && !c.ok ? '  (descargando)' : '')));
-    }
-    el.textContent = 'Sweet Papaya TV\n' +
+    for (var i = 0; i < list.length; i++) { var c = cache[list[i].key]; names.push('• ' + list[i].nombre + (c && c.fail ? '  ⚠ no carga' : (!c || !c.ok ? '  (descargando)' : ''))); }
+    el.textContent = 'Sweet Papaya TV' + (TEST ? ' · PRUEBAS' : '') + '\n' +
       'Hora de la TV: ' + today() + ' ' + nowHM() + '\n' +
-      'Playlist: ' + (playlistVersion || '—') + (loadedAt ? '  (revisada ' + pad(loadedAt.getHours()) + ':' + pad(loadedAt.getMinutes()) + ')' : '') + '\n' +
-      'Promos activas: ' + list.length + ' de ' + promos.length + '\n' + names.join('\n') +
+      'Origen: ' + (source === 'pos' ? 'POS · Dirección → TV' : source === 'playlist' ? 'playlist.json (respaldo)' : '—') + (loadedAt ? '  (revisado ' + pad(loadedAt.getHours()) + ':' + pad(loadedAt.getMinutes()) + ')' : '') + '\n' +
+      'Presentación: ' + (cfg.on ? 'en marcha' : 'detenida') + ' · ' + cfg.segundos_por_defecto + ' s · ' + (cfg.anim ? 'transiciones aleatorias' : 'desvanecer') + '\n' +
+      'Anuncios activos: ' + list.length + ' de ' + promos.length + '\n' + names.join('\n') +
       (lastError ? '\n⚠ ' + lastError : '') + '\nPantalla completa: ' + (isFull() ? 'sí' : 'no');
-    el.className = el.className.replace(/\bhidden\b/g, '');
+    setOrientation(el, cfg.pantalla_vertical !== false);
+    delClass(el, 'hidden');
     clearTimeout(infoTimer);
     if (!DEBUG) infoTimer = setTimeout(function () { info(false); }, 15000);
   }
@@ -249,13 +342,11 @@
   document.addEventListener('keydown', function (e) {
     var k = e.key || '', code = e.keyCode;
     if (k === 'ArrowUp' || k === 'ArrowDown' || code === 38 || code === 40 || code === 165 || k === 'Info') { info(true); e.preventDefault(); return; }
-    // OK / Enter / any other key: start and go full screen
     start(true);
   });
   document.addEventListener('click', function () { start(true); });
   $('btn').addEventListener('click', function (e) { e.stopPropagation(); start(true); });
 
-  // Auto-start after 15 s even if nobody presses OK (address bar may stay visible until someone does)
   var left = 15;
   var cd = setInterval(function () {
     if (started) { clearInterval(cd); return; }
@@ -264,15 +355,12 @@
   }, 1000);
   try { $('btn').focus(); } catch (e) {}
 
-  // Offline support: keeps the last good copy of the page and promos for when the Wi-Fi drops at boot
-  if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    try { navigator.serviceWorker.register('sw.js'); } catch (e) {}
-  }
-
+  if ('serviceWorker' in navigator && location.protocol === 'https:') { try { navigator.serviceWorker.register('sw.js'); } catch (e) {} }
   document.addEventListener('visibilitychange', function () { if (!document.hidden) keepAwake(); });
 
-  loadPlaylist();
-  schedulePlaylist();
+  poll();
+  setInterval(poll, POLL_MS);
+  setInterval(function () { if (source === 'playlist') loadLegacy(); }, 5 * 60000);
   if (DEBUG) setInterval(function () { info(true); }, 5000);
 })();
 </script>

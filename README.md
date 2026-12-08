@@ -1,6 +1,9 @@
 # Sweet Papaya TV
 
-Promo loop for the in-store TV (Plaza Río). The TV opens this page in Chrome and plays the promos in `playlist.json` forever.
+Promo loop for the in-store TV (Plaza Río). The TV opens this page in Chrome and plays the ads managed in the POS: **Dirección → TV** (start/stop, order, on/off, dates, duration, random transitions).
+
+- Data: Firestore `tv_pub/estado` + `tv_pub/img_<id>` (test data: `t_tv_pub`, open this page with `?pruebas`). The page checks every 20 s.
+- Fallback: while the POS has no TV data yet (or can't be read), it plays `playlist.json` below.
 
 - **TV address:** https://sweetpapayario.github.io/sweetpapaya-tv/
 - **Check status on the TV:** press Up or Down on the remote. Or open `?debug=1` on any device.
@@ -15,7 +18,7 @@ Promo loop for the in-store TV (Plaza Río). The TV opens this page in Chrome an
 | `assets/` | Logo and the small video that keeps the screen awake |
 | `sw.js` | Offline copy, so the loop survives a Wi-Fi drop |
 
-## playlist.json fields
+## playlist.json fields (fallback only)
 
 | Field | Required | Example | Meaning |
 |---|---|---|---|
